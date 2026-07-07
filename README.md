@@ -12,8 +12,9 @@ This is a Model Context Protocol (MCP) tool that allows Claude to interact with 
   - Read unread and regular emails
   - Search emails by keywords
   - Send emails with to, cc, and bcc recipients
+  - **Create draft emails to review and send manually** (nothing is sent automatically)
   - **Send HTML-formatted emails**
-  - **Attach files to emails**
+  - **Attach files to emails** (restricted to files inside your home directory)
   - List mail folders
 - Calendar:
   - View today's events
@@ -132,6 +133,27 @@ Search for contact information for Jane Smith
 ```
 
 ## Advanced Features
+
+### Draft vs. Send
+
+The mail tool supports two ways of composing an outgoing message:
+
+- **`draft`** — creates the message in Outlook with recipients, subject, body, and
+  attachments filled in, opens the compose window, and stops there. Nothing is sent;
+  you review and click Send yourself. Ideal for sending a test to yourself first, then
+  reusing the same subject/body for a batch.
+- **`send`** — delivers the message immediately.
+
+```
+Create a draft email to me@example.com with subject "Test" and body "Hello"
+```
+
+### Security notes
+
+- All text interpolated into AppleScript (subject, body, recipients, folder names,
+  search terms) is escaped so message content cannot inject or run arbitrary AppleScript.
+- Attachments are restricted to files inside your home directory. Paths outside it
+  (e.g. `/etc/passwd`) or path-traversal attempts are rejected.
 
 ### HTML Email Support
 

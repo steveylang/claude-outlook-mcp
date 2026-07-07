@@ -7,6 +7,34 @@ import {
   type Tool,
 } from "@modelcontextprotocol/sdk/types.js";
 import { runAppleScript } from 'run-applescript';
+import os from 'os';
+import path from 'path';
+
+// ====================================================
+// 0. Security Helpers
+// ====================================================
+
+// Escape a string for safe interpolation inside an AppleScript double-quoted
+// literal. Backslashes MUST be escaped before quotes: otherwise a trailing
+// backslash in the input neutralises the quote escape (the sequence \" would
+// become a literal backslash followed by an unescaped quote that terminates
+// the string), allowing arbitrary AppleScript to be injected.
+function escapeAppleScriptString(s: string): string {
+  return s.replace(/\\/g, '\\\\').replace(/"/g, '\\"');
+}
+
+// Resolve an attachment path and verify it is inside the user's home directory.
+// Rejects path-traversal attempts (e.g. ../../etc/passwd) and absolute paths
+// outside the home tree, so email content can never cause an arbitrary file to
+// be attached and exfiltrated.
+function safeAttachmentPath(filePath: string): string {
+  const homeDir = os.homedir();
+  const resolved = path.resolve(filePath);
+  if (!resolved.startsWith(homeDir + path.sep) && resolved !== homeDir) {
+    throw new Error(`Attachment path is outside the home directory and was rejected: ${resolved}`);
+  }
+  return resolved;
+}
 
 // ====================================================
 // 1. Tool Definitions
@@ -21,8 +49,8 @@ const OUTLOOK_MAIL_TOOL: Tool = {
     properties: {
       operation: {
         type: "string",
-        description: "Operation to perform: 'unread', 'search', 'send', 'folders', or 'read'",
-        enum: ["unread", "search", "send", "folders", "read"]
+        description: "Operation to perform: 'unread', 'search', 'send', 'draft', 'folders', or 'read'. Use 'draft' to create an email in Outlook for the user to review and send manually (nothing is sent automatically); 'send' delivers immediately.",
+        enum: ["unread", "search", "send", "draft", "folders", "read"]
       },
       folder: {
         type: "string",
@@ -229,11 +257,20 @@ async function getUnreadEmails(folder: string = "Inbox", limit: number = 10): Pr
   console.error(`[getUnreadEmails] Getting unread emails from folder: ${folder}, limit: ${limit}`);
   await checkOutlookAccess();
   
-  const folderPath = folder === "Inbox" ? "inbox" : folder;
+  const escapedFolderName = escapeAppleScriptString(folder);
   const script = `
     tell application "Microsoft Outlook"
       try
-        set theFolder to ${folderPath} -- Use the specified folder or default to inbox
+        -- Look up the folder by (quoted) name to avoid unquoted identifier injection
+        if "${escapedFolderName}" is "Inbox" then
+          set theFolder to inbox
+        else
+          try
+            set theFolder to (first mail folder whose name is "${escapedFolderName}")
+          on error
+            set theFolder to inbox
+          end try
+        end if
         set unreadMessages to {}
         set allMessages to messages of theFolder
         set i to 0
@@ -328,15 +365,24 @@ async function searchEmails(searchTerm: string, folder: string = "Inbox", limit:
   console.error(`[searchEmails] Searching for "${searchTerm}" in folder: ${folder}, limit: ${limit}`);
   await checkOutlookAccess();
   
-  const folderPath = folder === "Inbox" ? "inbox" : folder;
+  const escapedFolderName = escapeAppleScriptString(folder);
   const script = `
     tell application "Microsoft Outlook"
       try
-        set theFolder to ${folderPath}
+        -- Look up the folder by (quoted) name to avoid unquoted identifier injection
+        if "${escapedFolderName}" is "Inbox" then
+          set theFolder to inbox
+        else
+          try
+            set theFolder to (first mail folder whose name is "${escapedFolderName}")
+          on error
+            set theFolder to inbox
+          end try
+        end if
         set searchResults to {}
         set allMessages to messages of theFolder
         set i to 0
-        set searchString to "${searchTerm.replace(/"/g, '\\"')}"
+        set searchString to "${escapeAppleScriptString(searchTerm)}"
         
         repeat with theMessage in allMessages
           if (subject of theMessage contains searchString) or (content of theMessage contains searchString) then
@@ -422,95 +468,6 @@ async function searchEmails(searchTerm: string, folder: string = "Inbox", limit:
   }
 }
 
-async function checkAttachmentPath(filePath: string): Promise<string> {
-  try {
-    // Convert to absolute path if relative
-    let fullPath = filePath;
-    if (!filePath.startsWith('/')) {
-      const cwd = process.cwd();
-      fullPath = `${cwd}/${filePath}`;
-    }
-    
-    // Check if the file exists and is readable
-    const fs = require('fs');
-    const { promisify } = require('util');
-    const access = promisify(fs.access);
-    const stat = promisify(fs.stat);
-    
-    try {
-      await access(fullPath, fs.constants.R_OK);
-      const stats = await stat(fullPath);
-      
-      return `File exists and is readable: ${fullPath}\nSize: ${stats.size} bytes\nPermissions: ${stats.mode.toString(8)}\nLast modified: ${stats.mtime}`;
-    } catch (err) {
-      return `ERROR: Cannot access file: ${fullPath}\nError details: ${err.message}`;
-    }
-  } catch (error) {
-    return `Failed to check attachment path: ${error.message}`;
-  }
-}
-
-// Add a debug version of sending email with attachment to test if files are accessible
-async function debugSendEmailWithAttachment(
-  to: string,
-  subject: string,
-  body: string,
-  attachmentPath: string
-): Promise<string> {
-  // First check if the file exists and is readable
-  const fileStatus = await checkAttachmentPath(attachmentPath);
-  console.error(`[debugSendEmail] Attachment status: ${fileStatus}`);
-  
-  // Create a simple AppleScript that just attempts to open the file
-  const script = `
-    set theFile to POSIX file "${attachmentPath.replace(/"/g, '\\"')}"
-    try
-      tell application "Finder"
-        set fileExists to exists file theFile
-        set fileInfo to info for file theFile
-        return "File exists: " & fileExists & ", size: " & (size of fileInfo)
-      end tell
-    on error errMsg
-      return "Error accessing file: " & errMsg
-    end try
-  `;
-  
-  try {
-    const result = await runAppleScript(script);
-    console.error(`[debugSendEmail] AppleScript file check: ${result}`);
-    
-    // Now try to actually create a draft with the attachment
-    const emailScript = `
-      tell application "Microsoft Outlook"
-        try
-          set newMessage to make new outgoing message with properties {subject:"DEBUG: ${subject.replace(/"/g, '\\"')}", visible:true}
-          set content of newMessage to "${body.replace(/"/g, '\\"')}"
-          set to recipients of newMessage to {"${to}"}
-          
-          try
-            set attachmentFile to POSIX file "${attachmentPath.replace(/"/g, '\\"')}"
-            make new attachment at newMessage with properties {file:attachmentFile}
-            set attachResult to "Successfully attached file"
-          on error attachErrMsg
-            set attachResult to "Failed to attach file: " & attachErrMsg
-          end try
-          
-          return attachResult
-        on error errMsg
-          return "Error creating email: " & errMsg
-        end try
-      end tell
-    `;
-    
-    const attachResult = await runAppleScript(emailScript);
-    console.error(`[debugSendEmail] Attachment result: ${attachResult}`);
-    
-    return `File check: ${fileStatus}\n\nAttachment test: ${attachResult}`;
-  } catch (error) {
-    console.error("[debugSendEmail] Error during debug:", error);
-    return `Debugging error: ${error.message}\n\nFile check: ${fileStatus}`;
-  }
-}
 // Update the sendEmail function to handle attachments and HTML content
 async function sendEmail(
   to: string, 
@@ -519,7 +476,8 @@ async function sendEmail(
   cc?: string, 
   bcc?: string, 
   isHtml: boolean = false,
-  attachments?: string[]
+  attachments?: string[],
+  draftOnly: boolean = false
 ): Promise<string> {
   console.error(`[sendEmail] Sending email to: ${to}, subject: "${subject}"`);
   console.error(`[sendEmail] Attachments: ${attachments ? JSON.stringify(attachments) : 'none'}`);
@@ -541,28 +499,20 @@ async function sendEmail(
   const bccName = bcc ? extractNameFromEmail(bcc) : "";
 
   // Escape special characters
-  const escapedSubject = subject.replace(/"/g, '\\"');
-  const escapedBody = body.replace(/"/g, '\\"').replace(/\n/g, '\\n');
-  
-  // Process attachments: Convert to absolute paths if they are relative
+  const escapedSubject = escapeAppleScriptString(subject);
+  const escapedBody = escapeAppleScriptString(body).replace(/\n/g, '\\n');
+
+  // Process attachments: resolve paths and reject anything outside the home directory
   let processedAttachments: string[] = [];
   if (attachments && attachments.length > 0) {
-    processedAttachments = attachments.map(path => {
-      // Check if path is absolute (starts with /)
-      if (path.startsWith('/')) {
-        return path;
-      }
-      // Get current working directory and join with relative path
-      const cwd = process.cwd();
-      return `${cwd}/${path}`;
-    });
+    processedAttachments = attachments.map(p => safeAttachmentPath(p));
     console.error(`[sendEmail] Processed attachments: ${JSON.stringify(processedAttachments)}`);
   }
-  
+
   // Create attachment script part with better error handling
-  const attachmentScript = processedAttachments.length > 0 
+  const attachmentScript = processedAttachments.length > 0
     ? processedAttachments.map(filePath => {
-      const escapedPath = filePath.replace(/"/g, '\\"');
+      const escapedPath = escapeAppleScriptString(filePath);
       return `
         try
           set attachmentFile to POSIX file "${escapedPath}"
@@ -574,6 +524,52 @@ async function sendEmail(
       `;
     }).join('\n')
     : '';
+
+  // Draft-only mode: create an outgoing message, fill it in, and DO NOT send it.
+  // `open msg` reveals the compose window so the user can review and click Send.
+  // Fields are set after creation (not passed as creation properties) because some
+  // Outlook builds reject a properties record here.
+  if (draftOnly) {
+    const draftScript = `
+      tell application "Microsoft Outlook"
+        try
+          set msg to make new outgoing message
+          set subject of msg to "${escapedSubject}"
+
+          ${isHtml ?
+            `set content type of msg to HTML
+             set content of msg to "${escapedBody}"`
+          :
+            `set content of msg to "${escapedBody}"`
+          }
+
+          make new to recipient at msg with properties {email address:{name:"${escapeAppleScriptString(toName)}", address:"${escapeAppleScriptString(to)}"}}
+          ${cc ? `make new cc recipient at msg with properties {email address:{name:"${escapeAppleScriptString(ccName)}", address:"${escapeAppleScriptString(cc)}"}}` : ''}
+          ${bcc ? `make new bcc recipient at msg with properties {email address:{name:"${escapeAppleScriptString(bccName)}", address:"${escapeAppleScriptString(bcc)}"}}` : ''}
+
+          ${attachmentScript}
+
+          -- Delay to allow attachments to be processed, then reveal the draft
+          delay 1
+          open msg
+          activate
+          return "Draft created successfully"
+        on error errMsg
+          return "Error: " & errMsg
+        end try
+      end tell
+    `;
+
+    console.error("[sendEmail] Executing AppleScript (draft-only mode)");
+    const result = await runAppleScript(draftScript);
+    console.error(`[sendEmail] Result (draft): ${result}`);
+
+    if (result.startsWith("Error:")) {
+      throw new Error(result);
+    }
+
+    return "A draft has been created and opened in Outlook. Review it and click Send when ready.";
+  }
 
   // Try approach 1: Using specific syntax for creating a message with attachments
   try {
@@ -590,9 +586,9 @@ async function sendEmail(
           }
           
           tell msg
-            set recipTo to make new to recipient with properties {email address:{name:"${toName}", address:"${to}"}}
-            ${cc ? `set recipCc to make new cc recipient with properties {email address:{name:"${ccName}", address:"${cc}"}}` : ''}
-            ${bcc ? `set recipBcc to make new bcc recipient with properties {email address:{name:"${bccName}", address:"${bcc}"}}` : ''}
+            set recipTo to make new to recipient with properties {email address:{name:"${escapeAppleScriptString(toName)}", address:"${escapeAppleScriptString(to)}"}}
+            ${cc ? `set recipCc to make new cc recipient with properties {email address:{name:"${escapeAppleScriptString(ccName)}", address:"${escapeAppleScriptString(cc)}"}}` : ''}
+            ${bcc ? `set recipBcc to make new bcc recipient with properties {email address:{name:"${escapeAppleScriptString(bccName)}", address:"${escapeAppleScriptString(bcc)}"}}` : ''}
             
             ${attachmentScript}
           end tell
@@ -601,7 +597,7 @@ async function sendEmail(
           delay 1
           
           send msg
-          return "Email sent successfully with attachments"
+          return "Email sent successfully"
         on error errMsg
           return "Error: " & errMsg
         end try
@@ -636,12 +632,12 @@ async function sendEmail(
               `set content of theMessage to "${escapedBody}"`
             }
             
-            set to recipients of theMessage to {"${to}"}
-            ${cc ? `set cc recipients of theMessage to {"${cc}"}` : ''}
-            ${bcc ? `set bcc recipients of theMessage to {"${bcc}"}` : ''}
-            
+            set to recipients of theMessage to {"${escapeAppleScriptString(to)}"}
+            ${cc ? `set cc recipients of theMessage to {"${escapeAppleScriptString(cc)}"}` : ''}
+            ${bcc ? `set bcc recipients of theMessage to {"${escapeAppleScriptString(bcc)}"}` : ''}
+
             ${processedAttachments.map(filePath => {
-              const escapedPath = filePath.replace(/"/g, '\\"');
+              const escapedPath = escapeAppleScriptString(filePath);
               return `
                 try
                   set attachmentFile to POSIX file "${escapedPath}"
@@ -690,12 +686,12 @@ async function sendEmail(
                 `set content of newMessage to "${escapedBody}"`
               }
               
-              set to recipients of newMessage to {"${to}"}
-              ${cc ? `set cc recipients of newMessage to {"${cc}"}` : ''}
-              ${bcc ? `set bcc recipients of newMessage to {"${bcc}"}` : ''}
-              
+              set to recipients of newMessage to {"${escapeAppleScriptString(to)}"}
+              ${cc ? `set cc recipients of newMessage to {"${escapeAppleScriptString(cc)}"}` : ''}
+              ${bcc ? `set bcc recipients of newMessage to {"${escapeAppleScriptString(bcc)}"}` : ''}
+
               ${processedAttachments.map(filePath => {
-                const escapedPath = filePath.replace(/"/g, '\\"');
+                const escapedPath = escapeAppleScriptString(filePath);
                 return `
                   try
                     set attachmentFile to POSIX file "${escapedPath}"
@@ -766,19 +762,20 @@ async function readEmails(folder: string = "Inbox", limit: number = 10): Promise
     await checkOutlookAccess();
     
     // Use a simplified approach that should be more compatible
+    const escapedFolderName = escapeAppleScriptString(folder);
     const script = `
       tell application "Microsoft Outlook"
         try
-          -- Get the folder by name safely
+          -- Get the folder by name safely (quoted to avoid injection)
           set targetFolder to null
           set allFolders to mail folders
           repeat with mailFolder in allFolders
-            if name of mailFolder is "${folder}" then
+            if name of mailFolder is "${escapedFolderName}" then
               set targetFolder to mailFolder
               exit repeat
             end if
           end repeat
-          
+
           if targetFolder is null then set targetFolder to inbox
           
           -- Get messages
@@ -841,6 +838,52 @@ async function readEmails(folder: string = "Inbox", limit: number = 10): Promise
 // 5. CALENDAR FUNCTIONS
 // ====================================================
 
+// AppleScript snippet that emits one calendar event as label-prefixed lines,
+// terminated by a record separator. Assumes `theEvent` is in scope and appends
+// to an `output` string. Using labeled lines (instead of an AppleScript record)
+// means commas and colons inside date strings, subjects, or locations no longer
+// corrupt parsing. start/end/location are wrapped in `try` so a missing property
+// is skipped rather than aborting the whole event.
+const EVENT_EMIT_APPLESCRIPT = `
+        set output to output & "SUBJECT: " & (subject of theEvent as string) & linefeed
+        try
+          set output to output & "START: " & (start time of theEvent as string) & linefeed
+        end try
+        try
+          set output to output & "END: " & (end time of theEvent as string) & linefeed
+        end try
+        try
+          set output to output & "LOCATION: " & (location of theEvent as string) & linefeed
+        end try
+        set output to output & "ID: " & (id of theEvent as string) & linefeed
+        set output to output & "===EVENT===" & linefeed
+`;
+
+// Parse the label-prefixed text emitted by EVENT_EMIT_APPLESCRIPT back into
+// event objects. Each field lives on its own line, so values may safely contain
+// commas and colons.
+function parseEventBlocks(result: string): any[] {
+  const events: any[] = [];
+  const field = (block: string, label: string): string => {
+    const m = block.match(new RegExp("^" + label + ": (.*)$", "m"));
+    return m ? m[1].trim() : "";
+  };
+  for (const block of result.split("===EVENT===")) {
+    if (!block.trim()) continue;
+    const subject = field(block, "SUBJECT");
+    if (!subject) continue;
+    const location = field(block, "LOCATION");
+    events.push({
+      subject,
+      start: field(block, "START"),
+      end: field(block, "END"),
+      location: !location || location === "missing value" ? "No location" : location,
+      id: field(block, "ID"),
+    });
+  }
+  return events;
+}
+
 // Function to get today's calendar events
 async function getTodayEvents(limit: number = 10): Promise<any[]> {
   console.error(`[getTodayEvents] Getting today's events, limit: ${limit}`);
@@ -848,74 +891,36 @@ async function getTodayEvents(limit: number = 10): Promise<any[]> {
   
   const script = `
     tell application "Microsoft Outlook"
-      set todayEvents to {}
+      set output to ""
       set theCalendar to default calendar
       set todayDate to current date
       set startOfDay to todayDate - (time of todayDate)
       set endOfDay to startOfDay + 1 * days
-      
+
       set eventList to events of theCalendar whose start time is greater than or equal to startOfDay and start time is less than endOfDay
-      
+
       set eventCount to count of eventList
       set limitCount to ${limit}
-      
+
       if eventCount < limitCount then
         set limitCount to eventCount
       end if
-      
+
       repeat with i from 1 to limitCount
         set theEvent to item i of eventList
-        set eventData to {subject:subject of theEvent, ¬
-                     start:start time of theEvent, ¬
-                     end:end time of theEvent, ¬
-                     location:location of theEvent, ¬
-                     id:id of theEvent}
-        
-        set end of todayEvents to eventData
+${EVENT_EMIT_APPLESCRIPT}
       end repeat
-      
-      return todayEvents
+
+      return output
     end tell
   `;
-  
+
   try {
     const result = await runAppleScript(script);
     console.error(`[getTodayEvents] Raw result length: ${result.length}`);
-    
-    // Parse the results
-    const events = [];
-    const matches = result.match(/\{([^}]+)\}/g);
-    
-    if (matches && matches.length > 0) {
-      for (const match of matches) {
-        try {
-          const props = match.substring(1, match.length - 1).split(',');
-          const event: any = {};
-          
-          props.forEach(prop => {
-            const parts = prop.split(':');
-            if (parts.length >= 2) {
-              const key = parts[0].trim();
-              const value = parts.slice(1).join(':').trim();
-              event[key] = value;
-            }
-          });
-          
-          if (event.subject) {
-            events.push({
-              subject: event.subject,
-              start: event.start,
-              end: event.end,
-              location: event.location || "No location",
-              id: event.id
-            });
-          }
-        } catch (parseError) {
-          console.error('[getTodayEvents] Error parsing event match:', parseError);
-        }
-      }
-    }
-    
+
+    const events = parseEventBlocks(result);
+
     console.error(`[getTodayEvents] Found ${events.length} events for today`);
     return events;
   } catch (error) {
@@ -931,74 +936,36 @@ async function getUpcomingEvents(days: number = 7, limit: number = 10): Promise<
   
   const script = `
     tell application "Microsoft Outlook"
-      set upcomingEvents to {}
+      set output to ""
       set theCalendar to default calendar
       set todayDate to current date
       set startOfToday to todayDate - (time of todayDate)
       set endDate to startOfToday + ${days} * days
-      
+
       set eventList to events of theCalendar whose start time is greater than or equal to todayDate and start time is less than endDate
-      
+
       set eventCount to count of eventList
       set limitCount to ${limit}
-      
+
       if eventCount < limitCount then
         set limitCount to eventCount
       end if
-      
+
       repeat with i from 1 to limitCount
         set theEvent to item i of eventList
-        set eventData to {subject:subject of theEvent, ¬
-                     start:start time of theEvent, ¬
-                     end:end time of theEvent, ¬
-                     location:location of theEvent, ¬
-                     id:id of theEvent}
-        
-        set end of upcomingEvents to eventData
+${EVENT_EMIT_APPLESCRIPT}
       end repeat
-      
-      return upcomingEvents
+
+      return output
     end tell
   `;
-  
+
   try {
     const result = await runAppleScript(script);
     console.error(`[getUpcomingEvents] Raw result length: ${result.length}`);
-    
-    // Parse the results
-    const events = [];
-    const matches = result.match(/\{([^}]+)\}/g);
-    
-    if (matches && matches.length > 0) {
-      for (const match of matches) {
-        try {
-          const props = match.substring(1, match.length - 1).split(',');
-          const event: any = {};
-          
-          props.forEach(prop => {
-            const parts = prop.split(':');
-            if (parts.length >= 2) {
-              const key = parts[0].trim();
-              const value = parts.slice(1).join(':').trim();
-              event[key] = value;
-            }
-          });
-          
-          if (event.subject) {
-            events.push({
-              subject: event.subject,
-              start: event.start,
-              end: event.end,
-              location: event.location || "No location",
-              id: event.id
-            });
-          }
-        } catch (parseError) {
-          console.error('[getUpcomingEvents] Error parsing event match:', parseError);
-        }
-      }
-    }
-    
+
+    const events = parseEventBlocks(result);
+
     console.error(`[getUpcomingEvents] Found ${events.length} upcoming events`);
     return events;
   } catch (error) {
@@ -1014,72 +981,33 @@ async function searchEvents(searchTerm: string, limit: number = 10): Promise<any
   
   const script = `
     tell application "Microsoft Outlook"
-      set searchResults to {}
+      set output to ""
       set theCalendar to default calendar
       set allEvents to events of theCalendar
       set i to 0
-      set searchString to "${searchTerm.replace(/"/g, '\\"')}"
-      
+      set searchString to "${escapeAppleScriptString(searchTerm)}"
+
       repeat with theEvent in allEvents
         if (subject of theEvent contains searchString) or (location of theEvent contains searchString) then
           set i to i + 1
-          set eventData to {subject:subject of theEvent, ¬
-                       start:start time of theEvent, ¬
-                       end:end time of theEvent, ¬
-                       location:location of theEvent, ¬
-                       id:id of theEvent}
-          
-          set end of searchResults to eventData
-          
+${EVENT_EMIT_APPLESCRIPT}
           -- Stop if we've reached the limit
           if i >= ${limit} then
             exit repeat
           end if
         end if
       end repeat
-      
-      return searchResults
+
+      return output
     end tell
   `;
-  
+
   try {
     const result = await runAppleScript(script);
     console.error(`[searchEvents] Raw result length: ${result.length}`);
-    
-    // Parse the results
-    const events = [];
-    const matches = result.match(/\{([^}]+)\}/g);
-    
-    if (matches && matches.length > 0) {
-      for (const match of matches) {
-        try {
-          const props = match.substring(1, match.length - 1).split(',');
-          const event: any = {};
-          
-          props.forEach(prop => {
-            const parts = prop.split(':');
-            if (parts.length >= 2) {
-              const key = parts[0].trim();
-              const value = parts.slice(1).join(':').trim();
-              event[key] = value;
-            }
-          });
-          
-          if (event.subject) {
-            events.push({
-              subject: event.subject,
-              start: event.start,
-              end: event.end,
-              location: event.location || "No location",
-              id: event.id
-            });
-          }
-        } catch (parseError) {
-          console.error('[searchEvents] Error parsing event match:', parseError);
-        }
-      }
-    }
-    
+
+    const events = parseEventBlocks(result);
+
     console.error(`[searchEvents] Found ${events.length} matching events`);
     return events;
   } catch (error) {
@@ -1102,9 +1030,9 @@ async function createEvent(subject: string, start: string, end: string, location
   const formattedEnd = `date "${endDate.getMonth() + 1}/${endDate.getDate()}/${endDate.getFullYear()} ${endDate.getHours()}:${endDate.getMinutes()}:${endDate.getSeconds()}"`;
   
   // Escape strings for AppleScript
-  const escapedSubject = subject.replace(/"/g, '\\"');
-  const escapedLocation = location ? location.replace(/"/g, '\\"') : "";
-  const escapedBody = body ? body.replace(/"/g, '\\"') : "";
+  const escapedSubject = escapeAppleScriptString(subject);
+  const escapedLocation = location ? escapeAppleScriptString(location) : "";
+  const escapedBody = body ? escapeAppleScriptString(body) : "";
   
   let script = `
     tell application "Microsoft Outlook"
@@ -1128,7 +1056,7 @@ async function createEvent(subject: string, start: string, end: string, location
     const attendeeList = attendees.split(',').map(email => email.trim());
     
     for (const attendee of attendeeList) {
-      const escapedAttendee = attendee.replace(/"/g, '\\"');
+      const escapedAttendee = escapeAppleScriptString(attendee);
       script += `
         make new attendee at newEvent with properties {email address:"${escapedAttendee}"}
       `;
@@ -1309,7 +1237,7 @@ async function searchContacts(searchTerm: string, limit: number = 10): Promise<a
         set searchResults to {}
         set allContacts to contacts
         set i to 0
-        set searchString to "${searchTerm.replace(/"/g, '\\"')}"
+        set searchString to "${escapeAppleScriptString(searchTerm)}"
         
         repeat with theContact in allContacts
           try
@@ -1409,7 +1337,7 @@ async function searchContacts(searchTerm: string, limit: number = 10): Promise<a
         const alternativeScript = `
           tell application "Microsoft Outlook"
             set matchingContacts to {}
-            set searchString to "${searchTerm.replace(/"/g, '\\"')}"
+            set searchString to "${escapeAppleScriptString(searchTerm)}"
             set i to 0
             
             repeat with theContact in contacts
@@ -1451,7 +1379,7 @@ async function searchContacts(searchTerm: string, limit: number = 10): Promise<a
 
 // Type guards for arguments
 function isMailArgs(args: unknown): args is {
-  operation: "unread" | "search" | "send" | "folders" | "read";
+  operation: "unread" | "search" | "send" | "draft" | "folders" | "read";
   folder?: string;
   limit?: number;
   searchTerm?: string;
@@ -1467,16 +1395,17 @@ function isMailArgs(args: unknown): args is {
   
   const { operation } = args as any;
   
-  if (!operation || !["unread", "search", "send", "folders", "read"].includes(operation)) {
+  if (!operation || !["unread", "search", "send", "draft", "folders", "read"].includes(operation)) {
     return false;
   }
-  
+
   // Check required fields based on operation
   switch (operation) {
     case "search":
       if (!(args as any).searchTerm) return false;
       break;
     case "send":
+    case "draft":
       if (!(args as any).to || !(args as any).subject || !(args as any).body) return false;
       break;
   }
@@ -1619,21 +1548,50 @@ server.setRequestHandler(CallToolRequestSchema, async (request) => {
             console.error(`[CallTool] Send email with attachments: ${args.attachments ? JSON.stringify(args.attachments) : 'none'}`);
             
             const result = await sendEmail(
-              args.to, 
-              args.subject, 
-              args.body, 
-              args.cc, 
-              args.bcc, 
+              args.to,
+              args.subject,
+              args.body,
+              args.cc,
+              args.bcc,
               args.isHtml || false,
-              args.attachments
+              args.attachments,
+              false
             );
-            
+
             return {
               content: [{ type: "text", text: result }],
               isError: false
             };
           }
-          
+
+          case "draft": {
+            if (!args.to || !args.subject || !args.body) {
+              throw new Error("Recipient (to), subject, and body are required for draft operation");
+            }
+
+            if (args.attachments && !Array.isArray(args.attachments)) {
+              throw new Error("Attachments must be an array of file paths");
+            }
+
+            console.error(`[CallTool] Create draft with attachments: ${args.attachments ? JSON.stringify(args.attachments) : 'none'}`);
+
+            const result = await sendEmail(
+              args.to,
+              args.subject,
+              args.body,
+              args.cc,
+              args.bcc,
+              args.isHtml || false,
+              args.attachments,
+              true // draftOnly: create the message but do not send it
+            );
+
+            return {
+              content: [{ type: "text", text: result }],
+              isError: false
+            };
+          }
+
           case "folders": {
             const folders = await getMailFolders();
             return {
