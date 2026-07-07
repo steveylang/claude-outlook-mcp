@@ -6,6 +6,56 @@ This is a Model Context Protocol (MCP) tool that allows Claude to interact with 
   <img width="380" height="200" src="https://glama.ai/mcp/servers/0j71n92wnh/badge" alt="Claude Outlook Tool MCP server" />
 </a>
 
+## About this fork
+
+This fork hardens and extends the original tool. How it works is unchanged: the
+server has no network access, no OAuth, and no stored credentials. Every operation
+generates an AppleScript snippet and runs it via `osascript`, which drives the copy
+of Outlook already running and signed in as you. Trust is therefore entirely local
+(macOS Automation permissions), and the tool inherits whatever your Outlook session
+can already do.
+
+### Changes vs. upstream
+
+**Security hardening**
+- **AppleScript injection fixed.** All interpolated text (subject, body, recipients,
+  folder names, search terms, event fields) is escaped with a helper that escapes
+  backslashes *before* quotes. The original code escaped only quotes, so a trailing
+  backslash in message content could break out of the string literal and inject
+  arbitrary AppleScript (which can `do shell script`).
+- **Folder-name injection fixed.** Folders are looked up by *quoted* name instead of
+  being interpolated as raw, unquoted AppleScript.
+- **Attachment path restriction.** Attachments are limited to files inside your home
+  directory; absolute paths outside it and `../` traversal are rejected, so message
+  content can't cause an arbitrary file (e.g. `/etc/passwd`) to be attached and sent.
+- Removed dead debug helpers that carried the old weak escaping.
+
+**New feature**
+- **`draft` operation** (mail): composes the message in Outlook — recipients, subject,
+  body, attachments — opens the compose window, and **does not send**. You review and
+  click Send. Ideal for sending a test to yourself, then reusing the same subject/body
+  for a batch. `send` still delivers immediately.
+
+**Bug fixes**
+- Calendar reads no longer use the reserved word `end` as an AppleScript record label
+  (a compile error — upstream issue #8).
+- Calendar reads no longer corrupt event times. The old parser split AppleScript's
+  human-readable output on commas and colons — the exact characters inside date
+  strings — so every event's time collapsed to a weekday and comma-containing subjects
+  or locations were clipped. Events are now emitted one labeled field per line and
+  parsed line-by-line.
+
+### Known limitation: New Outlook for Mac
+
+**New Outlook for Mac has removed calendar/event AppleScript support.** On that build,
+all calendar operations (`today`, `upcoming`, `search`, `create`) fail with
+`-1728` errors because the scripting surface no longer exists — this is a Microsoft
+platform change, not a bug in this tool. Mail and contacts still work because messages
+remain scriptable. Calendar features require **Legacy Outlook** (Outlook menu →
+"Legacy Outlook"). If you need calendar automation that survives Outlook updates, the
+Microsoft Graph API is the durable path, though it is a different architecture from
+this AppleScript bridge.
+
 ## Features
 
 - Mail:
@@ -16,7 +66,8 @@ This is a Model Context Protocol (MCP) tool that allows Claude to interact with 
   - **Send HTML-formatted emails**
   - **Attach files to emails** (restricted to files inside your home directory)
   - List mail folders
-- Calendar:
+- Calendar (⚠️ requires Legacy Outlook — unavailable on New Outlook for Mac; see
+  [Known limitation](#known-limitation-new-outlook-for-mac)):
   - View today's events
   - View upcoming events
   - Search for events
